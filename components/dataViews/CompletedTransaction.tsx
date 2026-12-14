@@ -6,21 +6,32 @@ import HashView from "./HashView";
 
 interface CompletedTransactionProps {
   readonly transactionHash: string;
+  readonly code?: number;
+  readonly log?: string;
 }
 
-const CompletedTransaction = ({ transactionHash }: CompletedTransactionProps) => {
+const CompletedTransaction = ({ transactionHash, code, log }: CompletedTransactionProps) => {
   const { chain } = useChains();
   const explorerLink = explorerLinkTx(chain.explorerLinks.tx, transactionHash);
 
   return (
     <StackableContainer lessPadding lessMargin>
       <StackableContainer lessPadding lessMargin lessRadius>
-        <div className="confirmation">
-          <svg viewBox="0 0 77 60" fill="none" xmlns="http://www.w3.org/2000/svg">
-            <path d="M5 30L26 51L72 5" stroke="white" strokeWidth="12" />
-          </svg>
-          <p>This transaction has been broadcast</p>
-        </div>
+        {code === undefined ? (
+          <p role="status">Broadcasted. Awaiting confirmation on chain.</p>
+        ) : code !== 0 ? (
+          <p role="alert">
+            Execution failed (code {code}). {log} Fees and sequence may have been consumed. Create a
+            new proposal.
+          </p>
+        ) : (
+          <div className="confirmation">
+            <svg viewBox="0 0 77 60" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M5 30L26 51L72 5" stroke="white" strokeWidth="12" />
+            </svg>
+            <p>This transaction was confirmed on chain.</p>
+          </div>
+        )}
       </StackableContainer>
       <StackableContainer lessPadding lessMargin lessRadius>
         <label>Transaction Hash</label>
