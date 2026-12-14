@@ -7,7 +7,12 @@ import { isChainInfoFilled } from "@/context/ChainsContext/helpers";
 import { toastError, toastSuccess } from "@/lib/utils";
 import { MultisigThresholdPubkey } from "@cosmjs/amino";
 import { fromBase64 } from "@cosmjs/encoding";
-import { Account, StargateClient, makeMultisignedTxBytes } from "@cosmjs/stargate";
+import {
+  Account,
+  BroadcastTxError,
+  StargateClient,
+  makeMultisignedTxBytes,
+} from "@cosmjs/stargate";
 import { assert } from "@cosmjs/utils";
 import { GetServerSideProps } from "next";
 import { useRouter } from "next/router";
@@ -63,6 +68,34 @@ export const getServerSideProps: GetServerSideProps = async (context): Promise<P
   };
 };
 
+type BroadcastAttempt = { hash: string; accepted: boolean };
+
+// Keep only the public ID and acknowledgement in this tab, never signed bytes.
+function rememberAttempt(key: string, attempt: BroadcastAttempt | null) {
+  try {
+    if (attempt) sessionStorage.setItem(key, JSON.stringify(attempt));
+    else sessionStorage.removeItem(key);
+  } catch {
+    // Storage can be disabled. Keep tracking the transaction in memory.
+  }
+}
+
+function readAttempt(key: string): BroadcastAttempt | null {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(key) || "null");
+    if (
+      typeof value?.hash === "string" &&
+      /^[A-F0-9]{64}$/.test(value.hash) &&
+      typeof value.accepted === "boolean"
+    ) {
+      return value;
+    }
+  } catch {
+    // Ignore unavailable storage and malformed entries.
+  }
+  return null;
+}
+
 function signedBytes(
   tx: DbTransaction,
   pubkey: MultisigThresholdPubkey,
@@ -90,7 +123,8 @@ const TransactionPage = ({
   const [integrityError, setIntegrityError] = useState("");
   const [receipt, setReceipt] = useState<{ hash: string; code: number; log?: string }>();
   const [isBroadcasting, setIsBroadcasting] = useState(false);
-  const [submittedHash, setSubmittedHash] = useState("");
+  const [attempt, setAttempt] = useState<BroadcastAttempt | null>(null);
+  const submittedHash = attempt?.hash;
   const [saveWarning, setSaveWarning] = useState("");
   const [hashNotice, setHashNotice] = useState("");
   const broadcasting = useRef(false);
@@ -99,6 +133,12 @@ const TransactionPage = ({
   const txInfo = useMemo(() => dbTxFromJson(transactionJSON), [transactionJSON]);
   const router = useRouter();
   const multisigAddress = router.query.address?.toString();
+
+  const attemptKey = `broadcast:${txInfo?.chainId}:${multisigAddress}:${transactionID}`;
+
+  useEffect(() => {
+    setAttempt(readAttempt(attemptKey));
+  }, [attemptKey]);
 
   const addSignature = (signature: DbSignature) => {
     setCurrentSignatures((prevState: DbSignature[]) => [...prevState, signature]);
@@ -180,6 +220,7 @@ const TransactionPage = ({
   }, [txInfo, pubkey, multisigAddress, validSignatures, accountOnChain, submittedHash, savedHash]);
 
   const lookupHash = submittedHash || savedHash || candidateHash;
+  const unknownSubmission = attempt?.accepted === false;
   const pendingHash = submittedHash || (savedHash === candidateHash ? candidateHash : "");
 
   useEffect(() => {
@@ -235,7 +276,7 @@ const TransactionPage = ({
   ]);
 
   const broadcastTx = async () => {
-    if (broadcasting.current) return;
+    if (broadcasting.current || pendingHash || receipt) return;
     broadcasting.current = true;
     const loadingToastId = toast.loading("Broadcasting transaction");
 
@@ -278,27 +319,48 @@ const TransactionPage = ({
         }
       }
       const broadcaster = await StargateClient.connect(chain.nodeAddress);
-      const hash = await (async () => {
+      const hash = transactionId(signedTxBytes);
+      try {
+        const account = await broadcaster.getAccount(multisigAddress);
+        assert(
+          account?.sequence === txInfo.sequence && account.accountNumber === txInfo.accountNumber,
+          "Multisig sequence changed. Create a new proposal.",
+        );
+        assert((await broadcaster.getChainId()) === txInfo.chainId, "Wrong chain");
+
+        // A refresh may interrupt the response even after the node received the request.
+        const unknown = { hash, accepted: false };
+        rememberAttempt(attemptKey, unknown);
+        // Start receipt checks on a slow reply, but still handle the eventual node response.
+        const timeout = setTimeout(() => {
+          toast.dismiss(loadingToastId);
+          setHashNotice("");
+          setAttempt(unknown);
+        }, 15000);
         try {
-          const account = await broadcaster.getAccount(multisigAddress);
-          assert(
-            account?.sequence === txInfo.sequence && account.accountNumber === txInfo.accountNumber,
-            "Multisig sequence changed. Create a new proposal.",
-          );
-          assert((await broadcaster.getChainId()) === txInfo.chainId, "Wrong chain");
           const accepted = await broadcaster.broadcastTxSync(signedTxBytes);
-          assert(
-            accepted === transactionId(signedTxBytes),
-            "Node returned an unexpected transaction ID",
-          );
-          return accepted;
+          assert(accepted === hash, "Node returned an unexpected transaction ID");
+        } catch (error) {
+          if (error instanceof BroadcastTxError) {
+            rememberAttempt(attemptKey, null);
+            setAttempt(null);
+            setHashNotice("");
+            throw error;
+          }
+          // No definitive rejection. Look up the exact bytes without submitting them again.
+          setHashNotice("");
+          setAttempt(unknown);
+          return;
         } finally {
-          broadcaster.disconnect();
+          clearTimeout(timeout);
         }
-      })();
-      // Persist acceptance before polling for inclusion. A save error cannot undo a broadcast.
+      } finally {
+        broadcaster.disconnect();
+      }
+      const accepted = { hash, accepted: true };
+      rememberAttempt(attemptKey, accepted);
       setHashNotice("");
-      setSubmittedHash(hash);
+      setAttempt(accepted);
       toastSuccess("Transaction broadcasted with hash", hash);
       void requestJson(`/api/transaction/${transactionID}`, {
         body: { txHash: hash },
@@ -343,6 +405,8 @@ const TransactionPage = ({
               ? receipt.code === 0
                 ? "Completed Transaction"
                 : "Failed Transaction"
+              : unknownSubmission
+              ? "Submission status unknown"
               : pendingHash
               ? "Broadcasted Transaction"
               : "In Progress Transaction"}
@@ -357,6 +421,7 @@ const TransactionPage = ({
         {receipt || pendingHash ? (
           <CompletedTransaction
             transactionHash={receipt?.hash || pendingHash}
+            unknownSubmission={unknownSubmission}
             code={receipt?.code}
             log={receipt?.log}
           />

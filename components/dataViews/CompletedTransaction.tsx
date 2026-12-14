@@ -6,11 +6,17 @@ import HashView from "./HashView";
 
 interface CompletedTransactionProps {
   readonly transactionHash: string;
+  readonly unknownSubmission?: boolean;
   readonly code?: number;
   readonly log?: string;
 }
 
-const CompletedTransaction = ({ transactionHash, code, log }: CompletedTransactionProps) => {
+const CompletedTransaction = ({
+  transactionHash,
+  unknownSubmission,
+  code,
+  log,
+}: CompletedTransactionProps) => {
   const { chain } = useChains();
   const explorerLink = explorerLinkTx(chain.explorerLinks.tx, transactionHash);
 
@@ -18,7 +24,11 @@ const CompletedTransaction = ({ transactionHash, code, log }: CompletedTransacti
     <StackableContainer lessPadding lessMargin>
       <StackableContainer lessPadding lessMargin lessRadius>
         {code === undefined ? (
-          <p role="status">Broadcasted. Awaiting confirmation on chain.</p>
+          <p role="status">
+            {unknownSubmission
+              ? "The node did not confirm submission. Check this transaction ID before retrying."
+              : "Broadcasted. Awaiting confirmation on chain."}
+          </p>
         ) : code !== 0 ? (
           <p role="alert">
             Execution failed (code {code}). {log} Fees and sequence may have been consumed. Create a

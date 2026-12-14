@@ -1,7 +1,8 @@
-import { fireEvent, render, screen } from "@testing-library/react";
-import { StargateClient } from "@cosmjs/stargate";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { BroadcastTxError, StargateClient } from "@cosmjs/stargate";
 import TransactionPage from "../pages/[chainName]/[address]/transaction/[transactionID]";
 import { findReceipt } from "./broadcastReceipt";
+import { toastError } from "./utils";
 import { requestJson } from "./request";
 import { getMultisigAccount } from "./multisigHelpers";
 
@@ -29,6 +30,7 @@ jest.mock("./transactionIntegrity", () => ({
 }));
 jest.mock("./multisigHelpers", () => ({ getMultisigAccount: jest.fn() }));
 jest.mock("@cosmjs/stargate", () => ({
+  BroadcastTxError: class extends Error {},
   StargateClient: { connect: jest.fn() },
   makeMultisignedTxBytes: () => Uint8Array.of(1, 2, 3),
 }));
@@ -41,8 +43,12 @@ jest.mock("./broadcastReceipt", () => ({
 const hash = "AB".repeat(32);
 const broadcastTxSync = jest.fn().mockResolvedValue(hash);
 
-function mount(walletSequence: number, savedHash = "") {
+beforeEach(() => {
+  window.sessionStorage.clear();
   jest.clearAllMocks();
+});
+
+function mount(walletSequence: number, savedHash = "") {
   (getMultisigAccount as jest.Mock).mockResolvedValue([
     { value: { threshold: "1" } },
     { accountNumber: 1, sequence: walletSequence },
@@ -55,7 +61,7 @@ function mount(walletSequence: number, savedHash = "") {
   });
   (requestJson as jest.Mock).mockResolvedValue({ txHash: hash });
   const tx = { chainId: "lava-test", accountNumber: 1, sequence: 0, msgs: [] };
-  render(
+  return render(
     <TransactionPage
       transactionID="0x1"
       transactionJSON={JSON.stringify(tx)}
@@ -125,4 +131,104 @@ it("does not report a broadcast from a sequence change alone", async () => {
   expect(screen.getByText("In Progress Transaction")).toBeTruthy();
   expect(screen.queryByText(hash)).toBeNull();
   expect(broadcastTxSync).not.toHaveBeenCalled();
+});
+
+it("checks the exact ID after a lost broadcast response without reporting failure or resubmitting", async () => {
+  broadcastTxSync.mockRejectedValueOnce(new Error("Connection reset"));
+  let confirm!: (result: { code: number }) => void;
+  (findReceipt as jest.Mock).mockReturnValue(new Promise((resolve) => (confirm = resolve)));
+  mount(0);
+  fireEvent.click(await screen.findByRole("button", { name: "Broadcast Transaction" }));
+
+  await screen.findByText("Submission status unknown");
+  expect(screen.getByText(hash)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Broadcast Transaction" })).toBeNull();
+  expect(toastError).not.toHaveBeenCalled();
+  expect(requestJson).not.toHaveBeenCalled();
+  expect(findReceipt).toHaveBeenCalledWith("rpc", expect.anything(), "multisig", hash);
+  confirm({ code: 0 });
+  await screen.findByText("Completed Transaction");
+  expect(broadcastTxSync).toHaveBeenCalledTimes(1);
+});
+
+it("retains the accepted ID on reload when saving fails before the sequence advances", async () => {
+  (findReceipt as jest.Mock).mockResolvedValue(null);
+  (requestJson as jest.Mock).mockRejectedValueOnce(new Error("Failed to save"));
+  const view = mount(0);
+  fireEvent.click(await screen.findByRole("button", { name: "Broadcast Transaction" }));
+  await screen.findByText("Broadcasted Transaction");
+  expect(requestJson).toHaveBeenCalled();
+  view.unmount();
+
+  (findReceipt as jest.Mock).mockClear();
+  mount(0);
+  await screen.findByText("Broadcasted Transaction");
+  expect(screen.getByText(hash)).toBeTruthy();
+  expect(findReceipt).toHaveBeenCalledWith("rpc", expect.anything(), "multisig", hash);
+  expect(screen.queryByRole("button", { name: "Broadcast Transaction" })).toBeNull();
+  expect(broadcastTxSync).toHaveBeenCalledTimes(1);
+});
+
+it("checks the ID as unacknowledged when reloading before the RPC responds", async () => {
+  (findReceipt as jest.Mock).mockResolvedValue(null);
+  let interrupt!: (error: Error) => void;
+  broadcastTxSync.mockReturnValueOnce(new Promise((_, reject) => (interrupt = reject)));
+  const view = mount(0);
+  fireEvent.click(await screen.findByRole("button", { name: "Broadcast Transaction" }));
+  await waitFor(() => expect(broadcastTxSync).toHaveBeenCalled());
+  view.unmount();
+  interrupt(new Error("Request interrupted by reload"));
+
+  mount(0);
+  await screen.findByText("Submission status unknown");
+  expect(screen.getByText(hash)).toBeTruthy();
+  expect(findReceipt).toHaveBeenCalledWith("rpc", expect.anything(), "multisig", hash);
+  expect(requestJson).not.toHaveBeenCalled();
+  expect(broadcastTxSync).toHaveBeenCalledTimes(1);
+});
+
+it("allows retry after an explicit node rejection without saving or polling the ID", async () => {
+  broadcastTxSync.mockRejectedValueOnce(new BroadcastTxError(5, "sdk", "Insufficient funds"));
+  const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    mount(0);
+    fireEvent.click(await screen.findByRole("button", { name: "Broadcast Transaction" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalled());
+    expect(
+      screen.getByRole("button", { name: "Broadcast Transaction" }).hasAttribute("disabled"),
+    ).toBe(false);
+    expect(screen.queryByText(hash)).toBeNull();
+    expect(findReceipt).not.toHaveBeenCalled();
+    expect(requestJson).not.toHaveBeenCalled();
+  } finally {
+    errorLog.mockRestore();
+  }
+});
+
+it("clears an uncertain submission if the node explicitly rejects it after the timeout", async () => {
+  let reject!: (error: Error) => void;
+  broadcastTxSync.mockReturnValueOnce(new Promise((_, fail) => (reject = fail)));
+  (findReceipt as jest.Mock).mockResolvedValue(null);
+  const view = mount(0);
+  const button = await screen.findByRole("button", { name: "Broadcast Transaction" });
+  const errorLog = jest.spyOn(console, "error").mockImplementation(() => {});
+  jest.useFakeTimers();
+  try {
+    fireEvent.click(button);
+    await act(async () => jest.advanceTimersByTimeAsync(15001));
+    expect(screen.getByText("Submission status unknown")).toBeTruthy();
+    await act(async () => reject(new BroadcastTxError(5, "sdk", "Insufficient funds")));
+    expect(
+      screen.getByRole("button", { name: "Broadcast Transaction" }).hasAttribute("disabled"),
+    ).toBe(false);
+    expect(requestJson).not.toHaveBeenCalled();
+  } finally {
+    jest.useRealTimers();
+    errorLog.mockRestore();
+  }
+  view.unmount();
+  mount(0);
+  await screen.findByRole("button", { name: "Broadcast Transaction" });
+  expect(screen.queryByText(hash)).toBeNull();
+  expect(broadcastTxSync).toHaveBeenCalledTimes(1);
 });
